@@ -6,6 +6,18 @@ window.__ModuleLoader__.load({
 
     const API = '/plugins/musescore-omr/settings'
 
+    // The host route answers JSON; anything else (404 from an older host build,
+    // a proxy error page, an empty body) must not surface as a raw SyntaxError.
+    const readReply = async (reply) => {
+      const text = await reply.text()
+      if (!text.trim()) throw new Error(`HTTP ${reply.status}: empty response (host route missing; restart DSH after installing)`)
+      try {
+        return JSON.parse(text)
+      } catch {
+        throw new Error(`HTTP ${reply.status}: response is not JSON`)
+      }
+    }
+
     const STRINGS = {
       en: {
         title: 'MuseScore OMR',
@@ -174,7 +186,7 @@ window.__ModuleLoader__.load({
         setMessage('')
         try {
           const reply = await fetch(API, { headers: { accept: 'application/json' } })
-          const body = await reply.json()
+          const body = await readReply(reply)
           if (!body?.ok) throw new Error(body?.error || `${reply.status}`)
           adopt(body)
         } catch (error) {
@@ -199,7 +211,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ patch: values }),
           })
-          const body = await reply.json()
+          const body = await readReply(reply)
           if (!body?.ok) throw new Error(body?.error || `${reply.status}`)
           adopt(body)
           setMessage(t.saved)
@@ -217,7 +229,7 @@ window.__ModuleLoader__.load({
         setMessage('')
         try {
           const reply = await fetch(API, { method: 'DELETE' })
-          const body = await reply.json()
+          const body = await readReply(reply)
           if (!body?.ok) throw new Error(body?.error || `${reply.status}`)
           adopt(body)
           setMessage(t.saved)
@@ -296,19 +308,18 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(
           () =>
-            ctx.slots.inject('settings.plugins.tab', () =>
+            ctx.slots.inject('settings.section', () =>
               ctx.slots.register(
                 {
-                  name: 'settings.plugins.tab',
+                  name: 'settings.section',
                   id: 'musescore-omr',
-                  order: 70,
+                  order: 64,
                   label: () => 'MuseScore OMR',
-                  inject: () => ({ ctx }),
                 },
                 SettingsPage,
               ),
             ),
-          'musescore-omr settings page',
+          'musescore-omr settings section',
         )
       },
     }

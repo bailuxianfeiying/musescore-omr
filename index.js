@@ -825,76 +825,89 @@ export function apply(ctx, config) {
     timeoutMs: 30_000,
   })
 
-  // The settings page in the Web client edits the same file as the omr_settings tool.
-  const webServer = ctx.get('webServer')
-  if (webServer?.register) {
-    ctx.effect(() =>
-      webServer.register({
-        kind: 'exact',
-        path: '/plugins/musescore-omr/settings',
-        handler: async (request, response) => {
-          const send = (status, body) => {
-            response.statusCode = status
-            response.setHeader('content-type', 'application/json; charset=utf-8')
-            response.setHeader('cache-control', 'no-store')
-            response.end(JSON.stringify(body))
-          }
-          // A foreign page must not be able to rewrite settings through the user's browser.
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
+  // The Web client's settings page edits the same file as the omr_settings tool.
+  // webServer can come up after this plugin, so wait for it instead of probing once.
+  const settingsRoute = (server) =>
+    server.register({
+      kind: 'exact',
+      path: '/plugins/musescore-omr/settings',
+  handler: async (request, response) => {
+            const send = (status, body) => {
+              response.statusCode = status
+              response.setHeader('content-type', 'application/json; charset=utf-8')
+              response.setHeader('cache-control', 'no-store')
+              response.end(JSON.stringify(body))
+            }
+            // A foreign page must not be able to rewrite settings through the user's browser.
+            const origin = request.headers.origin
+            if (origin) {
+              let sameOrigin = false
+              try {
+                sameOrigin = new URL(origin).host === request.headers.host
+              } catch {
+                sameOrigin = false
+              }
+              if (!sameOrigin) return send(403, { ok: false, error: 'cross-origin request refused' })
+            }
             try {
-              sameOrigin = new URL(origin).host === request.headers.host
-            } catch {
-              sameOrigin = false
-            }
-            if (!sameOrigin) return send(403, { ok: false, error: 'cross-origin request refused' })
-          }
-          try {
-            if (request.method === 'GET') {
-              const settings = await loadSettings(config)
-              return send(200, { ok: true, path: SETTINGS_FILE, settings, keys: SETTINGS_META })
-            }
-            if (request.method === 'DELETE') {
-              let removed = true
-              try {
-                await unlink(SETTINGS_FILE)
-              } catch {
-                removed = false
+              if (request.method === 'GET') {
+                const settings = await loadSettings(config)
+                return send(200, { ok: true, path: SETTINGS_FILE, settings, keys: SETTINGS_META })
               }
-              const settings = await loadSettings(config)
-              return send(200, { ok: true, path: SETTINGS_FILE, removed, settings })
+              if (request.method === 'DELETE') {
+                let removed = true
+                try {
+                  await unlink(SETTINGS_FILE)
+                } catch {
+                  removed = false
+                }
+                const settings = await loadSettings(config)
+                return send(200, { ok: true, path: SETTINGS_FILE, removed, settings })
+              }
+              if (request.method === 'POST') {
+                const chunks = []
+                let size = 0
+                for await (const chunk of request) {
+                  size += chunk.length
+                  if (size > 64 * 1024) return send(413, { ok: false, error: 'body too large' })
+                  chunks.push(chunk)
+                }
+                let body = {}
+                try {
+                  body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+                } catch {
+                  return send(400, { ok: false, error: 'body is not JSON' })
+                }
+                const patch = {}
+                for (const [key, value] of Object.entries(body?.patch ?? {})) {
+                  if (SETTINGS_KEYS.includes(key)) patch[key] = value
+                }
+                if (!Object.keys(patch).length) return send(400, { ok: false, error: 'no valid keys in patch' })
+                await writeSettings(patch)
+                const settings = await loadSettings(config)
+                return send(200, { ok: true, path: SETTINGS_FILE, settings })
+              }
+              response.setHeader('allow', 'GET, POST, DELETE')
+              return send(405, { ok: false, error: 'method not allowed' })
+            } catch (error) {
+              return send(500, { ok: false, error: String(error?.message ?? error) })
             }
-            if (request.method === 'POST') {
-              const chunks = []
-              let size = 0
-              for await (const chunk of request) {
-                size += chunk.length
-                if (size > 64 * 1024) return send(413, { ok: false, error: 'body too large' })
-                chunks.push(chunk)
-              }
-              let body = {}
-              try {
-                body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-              } catch {
-                return send(400, { ok: false, error: 'body is not JSON' })
-              }
-              const patch = {}
-              for (const [key, value] of Object.entries(body?.patch ?? {})) {
-                if (SETTINGS_KEYS.includes(key)) patch[key] = value
-              }
-              if (!Object.keys(patch).length) return send(400, { ok: false, error: 'no valid keys in patch' })
-              await writeSettings(patch)
-              const settings = await loadSettings(config)
-              return send(200, { ok: true, path: SETTINGS_FILE, settings })
-            }
-            response.setHeader('allow', 'GET, POST, DELETE')
-            return send(405, { ok: false, error: 'method not allowed' })
-          } catch (error) {
-            return send(500, { ok: false, error: String(error?.message ?? error) })
-          }
-        },
-      }),
-    )
+      },
+    })
+
+  const mountSettingsRoute = (scope) => {
+    const server = scope.get?.('webServer') ?? ctx.get('webServer')
+    if (!server?.register) return
+    if (typeof scope.effect === 'function') {
+      scope.effect(() => settingsRoute(server), 'musescore-omr settings route')
+    } else {
+      settingsRoute(server)
+    }
+  }
+
+  try {
+    ctx.inject(['webServer'], mountSettingsRoute)
+  } catch {
+    mountSettingsRoute(ctx)
   }
 }

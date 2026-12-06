@@ -238,7 +238,7 @@ omr_video input:"C:\rec\practice.mp4" pick:["C:\out\frames\frame-003.png","C:\ou
 
 ## 配置
 
-设置文件：`<DSH_HOME>/musescore-omr/settings.json`（Windows 默认 `C:\Users\<你>\.dsh\musescore-omr\settings.json`）。DSH 的「设置 → 插件 → MuseScore OMR」页面、`omr_settings` 工具、直接编辑文件三者等价，写的是同一个文件；写入后下一次工具调用即生效，不需要重载插件。
+设置文件：`<DSH_HOME>/musescore-omr/settings.json`（Windows 默认 `C:\Users\<你>\.dsh\musescore-omr\settings.json`）。DSH 的「设置 → MuseScore OMR」页面、`omr_settings` 工具、直接编辑文件三者等价，写的是同一个文件；写入后下一次工具调用即生效，不需要重载插件。
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |

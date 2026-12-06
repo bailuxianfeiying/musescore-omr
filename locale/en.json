@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MuseScore OCR bridge",
+    "description": "Transcribe score images, PDFs and video frames into an editable MuseScore file locally through Audiveris and MuseScore 4. Image and PDF input works out of the box; video needs ffmpeg on PATH.",
+    "detail": "docs/DETAIL.md"
+  }
+}

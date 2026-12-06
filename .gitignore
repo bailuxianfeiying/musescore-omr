@@ -1,0 +1,17 @@
+node_modules/
+pnpm-lock.yaml
+
+# OCR 语言数据（约 68 MB），用 scripts/fetch-tessdata.mjs 获取，不入库
+tessdata/*.traineddata
+tessdata/*.part
+
+# 识别产物与日志
+omr-output/
+*.mscz
+*.mxl
+*.omr
+*.log
+
+# 本地调试
+probe/
+tmp/

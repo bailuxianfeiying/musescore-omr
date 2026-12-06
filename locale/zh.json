@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MuseScore 打谱桥接",
+    "description": "在本地把乐谱图片、PDF 和视频画面识别成可编辑的 MuseScore 乐谱：Audiveris 负责识谱，MuseScore 4 负责生成 .mscz。图片与 PDF 开箱可用，视频需要系统里有 ffmpeg。",
+    "detail": "docs/DETAIL.md"
+  }
+}

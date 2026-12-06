@@ -1,0 +1,33 @@
+{
+  "name": "@local/musescore-omr",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optical music recognition for DeepSeek Harness: turn score images and PDFs into editable MuseScore files through Audiveris and MuseScore 4.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "scripts": {
+    "fetch:tessdata": "node scripts/fetch-tessdata.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "scripts",
+    "locale/*.json",
+    "docs",
+    "tessdata",
+    "example",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ]
+}

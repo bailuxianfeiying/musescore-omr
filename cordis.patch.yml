@@ -1,0 +1,4 @@
+- insert:
+    - id: musescore-omr
+      name: '@local/musescore-omr'
+      config: {}

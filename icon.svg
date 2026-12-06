@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Sheet music scan">
+  <rect width="64" height="64" rx="14" fill="#1f2937"/>
+  <g stroke="#e5e7eb" stroke-width="1.6" stroke-linecap="round">
+    <line x1="16" y1="24" x2="48" y2="24"/>
+    <line x1="16" y1="30" x2="48" y2="30"/>
+    <line x1="16" y1="36" x2="48" y2="36"/>
+    <line x1="16" y1="42" x2="48" y2="42"/>
+  </g>
+  <ellipse cx="34" cy="36" rx="4.6" ry="3.4" transform="rotate(-18 34 36)" fill="#38bdf8"/>
+  <line x1="38" y1="35" x2="38" y2="20" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/>
+  <g stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" fill="none" opacity="0.9">
+    <path d="M12 20V13h7"/>
+    <path d="M52 20v-7h-7"/>
+    <path d="M12 44v7h7"/>
+    <path d="M52 44v7h-7"/>
+  </g>
+</svg>

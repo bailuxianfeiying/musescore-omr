@@ -13,13 +13,14 @@
 - 目录批量：把一个文件夹里的页面按文件名顺序拼成一本
 - 超大图自动缩放到 Audiveris 能接受的尺寸
 - 谱面文字（标题、速度、表情记号）识别，需要 Tesseract 语言数据
-- 视频按间隔抽帧后逐帧识别（需要 ffmpeg）
+- 视频抽帧、清晰度打分、看图选帧后识别（需要 ffmpeg）
 
 不能做：
 
 - 手写谱、复杂现代记谱、吉他六线谱的高质量识别
 - 从录音或 MIDI 反向打谱（这是 OMR，不是转录）
 - 自动纠错：识别错的音高、节奏不会自己修，需要在 MuseScore 里人工核对
+- 自己判断哪一帧拍得好：插件没有视觉模型，选帧由人或 AI 助手看缩略图完成
 - 有 DRM 或加密的 PDF
 - 一次处理上百页时的高并发（工具串行更稳）
 
@@ -143,17 +144,45 @@ Artifacts go to: C:\Users\<you>\Documents\omr-output
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `input` | string | 必填 | 视频文件 |
-| `startSec` | number | `0` | 从第几秒开始采样 |
-| `intervalSec` | number | `5` | 采样间隔，最小 0.5 秒 |
-| `frames` | number | `8` | 最多抽几帧，上限 30 |
 | `outputDir` | string | 同上 | 产物目录 |
-| `openInMuseScore` | boolean | `false` | 打开结果 |
+| `startSec` | number | `0` | 从第几秒开始采样 |
+| `intervalSec` | number | 设置值 `2` | 采样间隔，最小 0.5 秒 |
+| `frames` | number | 设置值 `24` | 最多抽几帧，上限 60 |
+| `pick` | string[] | — | 选定帧的路径；给了就只识别这些帧 |
+| `recognize` | boolean | `true` | `false` 时只抽帧返回清单，不识别 |
+| `autoSelect` | boolean | `true` | 自动识别时只取最清晰的一帧；`false` 则全部帧都送进 Audiveris |
+| `openInMuseScore` | boolean | 设置值 `false` | 打开结果 |
 
-没有 ffmpeg 时不会报错中断，而是返回 `ok: false` 并给出安装指引——这是刻意的：视频是附加能力，缺依赖不该让整个工具抛异常。
+抽帧用一条 ffmpeg 命令，同时得到图像和清晰度数据：`-vf fps=1/<interval>,blurdetect=block_width=32:block_height=32:block_pct=80,metadata=mode=print:file=frames-blur.txt`。随后为每帧生成 480 px 宽的 JPEG 缩略图。返回的 `frames[]` 里，`path` 是原帧、`thumb` 是缩略图、`blur` 是 blurdetect 分数（越小越清晰）、`timeSec` 是时间点。
 
-抽帧用 `ffmpeg -ss <startSec> -vf fps=1/<intervalSec> -frames:v <n>`，帧存到 `frames/frame-001.png`…，然后按 `omr_score` 的同一套流程识别。返回里 `frames` 是实际抽到的帧数。
+**为什么要有 `pick`**：清晰度分数只看"糊不糊"，看不出"这一帧被裁掉了半页""只拍到左半边""拍到的是桌面"。所以视频的正确用法是两段式：
 
-视频识别的现实预期：镜头晃动、翻页、手指遮挡、反光都会让某几帧不可用。正式用建议截单帧图交给 `omr_score`，视频只当粗筛。
+```
+omr_video input:"C:\rec\a.mp4" recognize:false frames:12 intervalSec:2
+```
+
+看 `thumbs/` 里的缩略图，挑出完整谱页，把 `frames/frame-00N.png` 的路径回传：
+
+```
+omr_video input:"C:\rec\a.mp4" pick:["C:\out\frames\frame-003.png"]
+```
+
+不选帧时默认只识别最清晰的一帧——同一页拍出的多帧会被 Audiveris 当成多页，生成重复乐谱。多页视频要逐页 `pick`，或直接对帧图调用 `omr_score`（它接受多张图片并拼成一本）。
+
+### omr_frames
+
+只抽帧，不识别。参数是 `omr_video` 去掉 `pick`/`recognize`/`autoSelect`/`openInMuseScore`。返回同样的帧清单（路径、缩略图、blur、时间点），适合"先看帧、再决定"的流程。
+
+### omr_settings
+
+| 参数 | 说明 |
+| --- | --- |
+| `action` | `show`（默认，打印生效值）/ `path`（只打印设置文件路径）/ `set`（写入给定键）/ `reset`（删除设置文件） |
+| 其余键 | 与设置表同名，配合 `set` 使用 |
+
+设置文件位于 `<DSH_HOME>/musescore-omr/settings.json`，键名见下一节「配置」。写入后下一次工具调用即生效，不需要重载插件。
+
+没有 ffmpeg 时 `omr_video` / `omr_frames` 不抛异常，而是返回 `ok: false` 并给出安装指引（`scripts/install-ffmpeg.mjs` 或 `winget install Gyan.FFmpeg`）——视频是附加能力，缺依赖不该让整个工具崩掉。
 
 ## 典型工作流
 
@@ -174,6 +203,20 @@ omr_score input:"D:\scores\beethoven\sonata.pdf" openInMuseScore:true
 
 **批量目录**：一个目录一套谱，按 `01.png`、`02.png` 命名，然后 `omr_score input:"D:\set01"`。
 
+**视频（手机录的谱面）**：先抽帧，看图挑页，再识别。
+
+```
+omr_video input:"C:\rec\practice.mp4" recognize:false frames:12 intervalSec:2
+```
+
+返回 `frames[]`，每个元素有 `thumb`（480 px 缩略图）、`blur`、`timeSec`。让 AI 助手看这些缩略图（或你自己看），挑出完整、正对、不反光的那几帧，回传它们的 `path`：
+
+```
+omr_video input:"C:\rec\practice.mp4" pick:["C:\out\frames\frame-003.png","C:\out\frames\frame-011.png"]
+```
+
+选中的帧会作为一本乐谱送进 Audiveris。如果视频只拍一页，直接 `omr_video input:"C:\rec\a.mp4"` 即可，默认自动取最清晰的一帧。
+
 **识别完继续编辑**：`openInMuseScore:true`，或者手动打开 `~/Documents/omr-output/<时间戳>/xxx.mscz`。
 
 ## 产物说明
@@ -187,33 +230,42 @@ omr_score input:"D:\scores\beethoven\sonata.pdf" openInMuseScore:true
 | `audiveris.log` | Audiveris 完整日志，识别异常时先看它 |
 | `<名字>.omr` | Audiveris 工程文件，可复用（再次识别同一文件更快） |
 | `shrunk-*.png` | 超大原图缩放后的副本，仅在触发缩放时出现 |
-| `frames/` | 视频抽帧，仅 `omr_video` 产生 |
+| `frames/` | 视频抽帧原图（`frame-001.png`…），`omr_video` / `omr_frames` 产生 |
+| `thumbs/` | 帧的 480 px 缩略图（`thumb-001.jpg`…），给人或 AI 看 |
+| `frames-blur.txt` | ffmpeg blurdetect 原始报告，`blur` 分数来源 |
 
 `.omr` 有概率写入失败，见下一节。
 
 ## 配置
 
-写在 `cordis.patch.yml` 的 `config` 里，改完重载插件生效：
+设置文件：`<DSH_HOME>/musescore-omr/settings.json`（Windows 默认 `C:\Users\<你>\.dsh\musescore-omr\settings.json`）。用 `omr_settings` 读写，或直接编辑文件；写入后下一次工具调用即生效，不需要重载插件。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `audiverisPath` | 自动探测 | Audiveris 可执行文件 |
+| `musescorePath` | 自动探测 | MuseScore 可执行文件 |
+| `ffmpegPath` | 自动探测 | ffmpeg 可执行文件（`scripts/install-ffmpeg.mjs` 会写入这一项） |
+| `tessdataDir` | 包内 `tessdata/` | Tesseract 语言数据目录 |
+| `outputDir` | `~/Documents/omr-output` | 产物根目录 |
+| `openInMuseScore` | `false` | 出谱后自动打开 |
+| `keepMusicXml` | `true` | 保留中间 MusicXML |
+| `maxPixels` | `19000000` | 超过则缩放（Audiveris 硬上限 2000 万） |
+| `frameIntervalSec` | `2` | 视频默认抽帧间隔（秒） |
+| `maxFrames` | `24` | 视频默认抽帧上限 |
+
+优先级：内置默认 < `settings.json` < `cordis.patch.yml` 的 `config` < 单次工具参数。
+
+`cordis.patch.yml` 的 `config` 仍然可用，适合在多个 DSH 实例间统一配置：
 
 ```yaml
 - insert:
     - id: musescore-omr
       name: '@local/musescore-omr'
       config:
-        audiverisPath: 'D:\Tools\Audiveris\Audiveris.exe'
-        musescorePath: 'D:\Tools\MuseScore4\bin\MuseScore4.exe'
         outputDir: 'D:\scores\omr-out'
-        tessdataDir: 'D:\Tools\tessdata'
 ```
 
-| 键 | 说明 |
-| --- | --- |
-| `audiverisPath` | Audiveris 可执行文件，覆盖默认探测 |
-| `musescorePath` | MuseScore 可执行文件，覆盖默认探测 |
-| `outputDir` | 固定产物根目录，覆盖 `~/Documents/omr-output` |
-| `tessdataDir` | 语言数据目录，覆盖包内 `tessdata/` 与 `TESSDATA_PREFIX` |
-
-所有键都可省略。优先级：工具参数 `outputDir` > 配置 `outputDir` > 默认目录。
+插件不会自己改写这个文件（那是用户的配置，可能还有别的插件条目）；改配置走 `omr_settings`。
 
 ## 故障排查
 

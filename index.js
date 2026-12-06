@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, open, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 
@@ -23,6 +23,11 @@ const DEFAULT_MUSESCORE = [
 const DEFAULT_AUDIVERIS = [
   'C:\\Program Files\\Audiveris\\Audiveris.exe',
   'C:\\Program Files (x86)\\Audiveris\\Audiveris.exe',
+]
+const DEFAULT_FFMPEG = [
+  'C:\\ffmpeg\\bin\\ffmpeg.exe',
+  'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
+  'C:\\Program Files (x86)\\ffmpeg\\bin\\ffmpeg.exe',
 ]
 
 function run(file, args, opts = {}) {
@@ -59,6 +64,10 @@ async function resolveExecutable(candidates, bare) {
   return onPath(bare)
 }
 
+async function findFfmpeg(settings) {
+  return resolveExecutable([settings?.ffmpegPath, ...DEFAULT_FFMPEG], 'ffmpeg')
+}
+
 function listLanguages(dir) {
   try {
     return readdirSync(dir)
@@ -70,9 +79,9 @@ function listLanguages(dir) {
   }
 }
 
-function resolveTessdataDir(config) {
+function resolveTessdataDir(settings) {
   const candidates = [
-    config?.tessdataDir,
+    settings?.tessdataDir,
     path.join(PKG_DIR, 'tessdata'),
     path.join(process.cwd(), 'omr-tessdata'),
     process.env.TESSDATA_PREFIX,
@@ -206,19 +215,145 @@ async function toMscz({ musescore, mxl, target, notes }) {
   return okFile ? target : null
 }
 
+// ---------- video frames: extract, measure sharpness, thumbnail ----------
+
+async function readBlurReport(file) {
+  const frames = []
+  let text = ''
+  try {
+    text = await readFile(file, 'utf8')
+  } catch {
+    return frames
+  }
+  let current = null
+  for (const line of text.split(/\r?\n/)) {
+    const head = line.match(/^frame:\s*(\d+)\s+pts:\s*\S+\s+pts_time:\s*([\d.]+)/)
+    if (head) {
+      current = { index: Number(head[1]) + 1, timeSec: Number(head[2]), blur: null }
+      frames.push(current)
+      continue
+    }
+    const blur = line.match(/lavfi\.blur=([\d.]+)/)
+    if (blur && current) current.blur = Number(blur[1])
+  }
+  return frames
+}
+
+function rankBySharpness(frames) {
+  return [...frames].sort((a, b) => (a.blur ?? Infinity) - (b.blur ?? Infinity))
+}
+
+async function extractFrames({ ffmpeg, input, outRoot, start, interval, maxFrames, notes }) {
+  const frameDir = path.join(outRoot, 'frames')
+  const thumbDir = path.join(outRoot, 'thumbs')
+  await mkdir(frameDir, { recursive: true })
+  await mkdir(thumbDir, { recursive: true })
+  const blurFile = 'frames-blur.txt'
+  const r = await run(ffmpeg, [
+    '-y', '-ss', String(start), '-i', input,
+    '-vf', `fps=1/${interval},blurdetect=block_width=32:block_height=32:block_pct=80,metadata=mode=print:file=${blurFile}`,
+    '-frames:v', String(maxFrames),
+    path.join(frameDir, 'frame-%03d.png'),
+  ], { timeout: 15 * 60_000, cwd: outRoot })
+  const names = (await readdir(frameDir)).filter((n) => /^frame-\d+\.png$/i.test(n)).sort()
+  if (!names.length) {
+    notes.push(`ffmpeg produced no frames: ${(r.stderr || r.message).slice(-600)}`)
+    return []
+  }
+  const blur = await readBlurReport(path.join(outRoot, blurFile))
+  const byIndex = new Map(blur.map((f) => [f.index, f]))
+  const frames = []
+  for (const name of names) {
+    const index = Number(name.match(/(\d+)/)[1])
+    const meta = byIndex.get(index)
+    const file = path.join(frameDir, name)
+    const thumb = path.join(thumbDir, `thumb-${String(index).padStart(3, '0')}.jpg`)
+    await run(ffmpeg, ['-y', '-i', file, '-vf', 'scale=480:-2', '-q:v', '4', thumb], { timeout: 60_000 })
+    frames.push({
+      index,
+      timeSec: meta?.timeSec ?? Math.round((start + (index - 1) * interval) * 10) / 10,
+      path: file,
+      thumb: existsSync(thumb) ? thumb : '',
+      blur: meta?.blur ?? null,
+    })
+  }
+  notes.push(`Extracted ${frames.length} frame(s) every ${interval}s from ${start}s; sharpness measured with ffmpeg blurdetect.`)
+  return frames
+}
+
 function stamp() {
   const d = new Date()
   const p = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
-const enginePaths = (config) => ({
-  musescore: config?.musescorePath || DEFAULT_MUSESCORE,
-  audiveris: config?.audiverisPath ? [config.audiverisPath, ...DEFAULT_AUDIVERIS] : DEFAULT_AUDIVERIS,
+// ---------- settings: <DSH_HOME>/musescore-omr/settings.json ----------
+
+const SETTINGS_ROOT = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'musescore-omr')
+const SETTINGS_FILE = path.join(SETTINGS_ROOT, 'settings.json')
+
+const SETTINGS_DEFAULTS = {
+  audiverisPath: '',
+  musescorePath: '',
+  ffmpegPath: '',
+  tessdataDir: '',
+  outputDir: '',
+  openInMuseScore: false,
+  keepMusicXml: true,
+  maxPixels: MAX_PIXELS,
+  frameIntervalSec: 2,
+  maxFrames: 24,
+}
+
+const SETTINGS_KEYS = Object.keys(SETTINGS_DEFAULTS)
+
+async function readSettingsFile() {
+  try {
+    const parsed = JSON.parse(await readFile(SETTINGS_FILE, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function normalizeSettings(input) {
+  const out = {}
+  for (const [key, value] of Object.entries(input ?? {})) {
+    if (!SETTINGS_KEYS.includes(key)) continue
+    const fallback = SETTINGS_DEFAULTS[key]
+    if (typeof fallback === 'boolean') {
+      if (typeof value === 'boolean') out[key] = value
+      continue
+    }
+    if (typeof fallback === 'number') {
+      const n = Number(value)
+      if (Number.isFinite(n) && n >= 0) out[key] = n
+      continue
+    }
+    out[key] = typeof value === 'string' ? value : String(value ?? '')
+  }
+  return out
+}
+
+async function loadSettings(config) {
+  const stored = normalizeSettings(await readSettingsFile())
+  return { ...SETTINGS_DEFAULTS, ...stored, ...normalizeSettings(config ?? {}) }
+}
+
+async function writeSettings(patch) {
+  const merged = { ...(await readSettingsFile()), ...normalizeSettings(patch) }
+  await mkdir(SETTINGS_ROOT, { recursive: true })
+  await writeFile(SETTINGS_FILE, `${JSON.stringify(merged, null, 2)}\n`, 'utf8')
+  return merged
+}
+
+const enginePaths = (s) => ({
+  musescore: s?.musescorePath || DEFAULT_MUSESCORE,
+  audiveris: s?.audiverisPath ? [s.audiverisPath, ...DEFAULT_AUDIVERIS] : DEFAULT_AUDIVERIS,
 })
 
-function baseDir(ctx, config) {
-  if (config?.outputDir) return config.outputDir
+function baseDir(settings) {
+  if (settings?.outputDir) return settings.outputDir
   return path.join(os.homedir(), 'Documents', 'omr-output')
 }
 
@@ -263,10 +398,11 @@ export function apply(ctx, config) {
       }),
     },
     execute: async () => {
+      const settings = await loadSettings(config)
       const notes = []
-      const audiveris = await resolveExecutable(enginePaths(config).audiveris, 'audiveris')
-      const musescore = await resolveExecutable(enginePaths(config).musescore, 'MuseScore4')
-      const ffmpeg = await onPath('ffmpeg')
+      const audiveris = await resolveExecutable(enginePaths(settings).audiveris, 'audiveris')
+      const musescore = await resolveExecutable(enginePaths(settings).musescore, 'MuseScore4')
+      const ffmpeg = await findFfmpeg(settings)
       let audiverisVersion = ''
       if (audiveris) {
         const r = await run(audiveris, ['-version'], { timeout: 90_000 })
@@ -284,7 +420,7 @@ export function apply(ctx, config) {
         notes.push('MuseScore 4 not found. Install MuseScore Studio 4 and pass MuseScore4.exe as musescorePath.')
       }
       if (!ffmpeg) notes.push('ffmpeg not found: video input needs ffmpeg on PATH (image and PDF input do not).')
-      const tessdataDir = resolveTessdataDir(config)
+      const tessdataDir = resolveTessdataDir(settings)
       const ocrLanguages = tessdataDir ? listLanguages(tessdataDir) : []
       if (!tessdataDir) {
         notes.push(
@@ -345,14 +481,15 @@ export function apply(ctx, config) {
       }),
     },
     execute: async (args, exec) => {
+      const settings = await loadSettings(config)
       const notes = []
       const input = path.resolve(String(args.input))
       if (!existsSync(input)) throw new Error(`Input not found: ${input}`)
       const statInput = await stat(input)
       if (!statInput.isFile() && !statInput.isDirectory()) throw new Error(`Input is neither a file nor a folder: ${input}`)
-      const audiveris = await resolveExecutable(enginePaths(config).audiveris, 'audiveris')
+      const audiveris = await resolveExecutable(enginePaths(settings).audiveris, 'audiveris')
       if (!audiveris) throw new Error('Audiveris not found. Run omr_doctor for a diagnosis.')
-      const musescore = await resolveExecutable(enginePaths(config).musescore, 'MuseScore4')
+      const musescore = await resolveExecutable(enginePaths(settings).musescore, 'MuseScore4')
       if (!musescore) throw new Error('MuseScore 4 not found. Run omr_doctor for a diagnosis.')
 
       let pages
@@ -368,13 +505,13 @@ export function apply(ctx, config) {
         pages = [input]
       }
 
-      const outRoot = args.outputDir ? path.resolve(String(args.outputDir)) : path.join(baseDir(ctx, config), stamp())
+      const outRoot = args.outputDir ? path.resolve(String(args.outputDir)) : path.join(baseDir(settings), stamp())
       await mkdir(outRoot, { recursive: true })
       notes.push(`Audiveris: ${audiveris}`)
 
       let result
       try {
-        result = await recognize({ audiveris, pages, workDir: outRoot, notes, tessdataDir: resolveTessdataDir(config) })
+        result = await recognize({ audiveris, pages, workDir: outRoot, notes, tessdataDir: resolveTessdataDir(settings) })
       } catch (error) {
         throw new Error(`Audiveris failed: ${String(error?.message ?? error)}`)
       }
@@ -408,19 +545,47 @@ export function apply(ctx, config) {
     timeoutMs: LONG_TIMEOUT,
   })
 
+  const frameItemSchema = {
+    type: 'object',
+    properties: {
+      index: { type: 'number' },
+      timeSec: { type: 'number' },
+      path: { type: 'string' },
+      thumb: { type: 'string', description: 'Small JPEG thumbnail for visual inspection, empty when not written.' },
+      blur: { type: 'number', description: 'Blur score from ffmpeg blurdetect; lower is sharper, -1 when not measured.' },
+    },
+    required: ['index', 'timeSec', 'path'],
+  }
+
+  const frameLines = (frames) => {
+    const lines = []
+    for (const f of rankBySharpness(frames ?? []).slice(0, 12)) {
+      const blurText = typeof f.blur === 'number' ? f.blur.toFixed(2) : 'n/a'
+      lines.push(`  ${String(f.index).padStart(3, '0')}  ${f.timeSec}s  blur ${blurText}  ${f.thumb || f.path}`)
+    }
+    return lines
+  }
+
   ctx.tools.register({
     name: 'omr_video',
     description:
-      'Transcribe sheet music shown in a video: extracts frames with ffmpeg, then runs the same Audiveris + MuseScore pipeline. Requires ffmpeg on PATH; still frames and page images give far better results than camera pans.',
+      'Extract candidate score pages from a video: ffmpeg samples frames, ffmpeg blurdetect scores how sharp each frame is, and small thumbnails are written so a vision model can inspect them and choose pages. Call it again with pick:[frame paths], or with recognize:true, to run the Audiveris + MuseScore pipeline.',
     parameters: {
       type: 'object',
       properties: {
         input: { type: 'string', description: 'Absolute path to a video file.' },
         outputDir: { type: 'string', description: 'Folder for the results. Defaults to <home>/Documents/omr-output/<timestamp>.' },
         startSec: { type: 'number', description: 'First second to sample (default 0).' },
-        frames: { type: 'number', description: 'Maximum number of frames to sample (default 8).' },
-        intervalSec: { type: 'number', description: 'Seconds between sampled frames (default 5).' },
-        openInMuseScore: { type: 'boolean', description: 'Open the finished .mscz in MuseScore (default false).' },
+        intervalSec: { type: 'number', description: 'Seconds between sampled frames (default from settings: frameIntervalSec, 2).' },
+        frames: { type: 'number', description: 'Maximum frames to extract (default from settings: maxFrames, 24).' },
+        pick: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Frame image paths chosen after inspecting the thumbnails; when given, only these frames are transcribed.',
+        },
+        recognize: { type: 'boolean', description: 'Run the transcription in this call (default true). Set false to only extract frames for inspection.' },
+        autoSelect: { type: 'boolean', description: 'When transcribing without pick, keep only the sharpest frames (default true).' },
+        openInMuseScore: { type: 'boolean', description: 'Open the finished .mscz in MuseScore (default from settings).' },
       },
       required: ['input'],
       additionalProperties: false,
@@ -430,71 +595,219 @@ export function apply(ctx, config) {
         type: 'object',
         properties: {
           ok: { type: 'boolean' },
-          score: { type: 'string' },
+          score: { type: 'string', description: 'Editable .mscz written, empty when only frames were extracted.' },
           outputDir: { type: 'string' },
-          frames: { type: 'number', description: 'Frames extracted and fed to Audiveris.' },
+          frameCount: { type: 'number' },
+          frames: { type: 'array', items: frameItemSchema, description: 'Extracted frames in playback order.' },
           notes: { type: 'array', items: { type: 'string' } },
         },
-        required: ['ok', 'score', 'outputDir', 'notes'],
+        required: ['ok', 'score', 'outputDir', 'frameCount', 'frames', 'notes'],
       },
       render: textRender((v) => {
-        const lines = [v.ok ? `Editable score: ${v.score}` : 'Video transcription failed.']
-        lines.push(`Artifacts: ${v.outputDir}${v.frames ? ` — ${v.frames} frame(s)` : ''}`)
+        const head = v.ok
+          ? v.score
+            ? `Editable score: ${v.score}`
+            : 'Frames extracted (no transcription requested).'
+          : 'Video transcription failed.'
+        const lines = [head, `Artifacts: ${v.outputDir} — ${v.frameCount ?? (v.frames ?? []).length} frame(s)`]
+        lines.push(...frameLines(v.frames))
         for (const note of v.notes ?? []) lines.push(`- ${note}`)
         return lines.join('\n')
       }),
     },
     execute: async (args) => {
+      const settings = await loadSettings(config)
       const notes = []
       const input = path.resolve(String(args.input))
       if (!existsSync(input)) throw new Error(`Input not found: ${input}`)
-      const ffmpeg = await onPath('ffmpeg')
+      const ffmpeg = await findFfmpeg(settings)
       if (!ffmpeg) {
         return {
           ok: false,
           score: '',
           outputDir: '',
-          frames: 0,
+          frameCount: 0,
+          frames: [],
           notes: [
             'ffmpeg is not installed, so video frames cannot be extracted.',
-            'Install ffmpeg (for example "winget install Gyan.FFmpeg" or from ffmpeg.org), reopen the session, then retry.',
+            'Run "node scripts/install-ffmpeg.mjs" from the plugin package, or "winget install Gyan.FFmpeg", then retry.',
             'Still images and PDFs work without ffmpeg: use omr_score on a screenshot page instead.',
           ],
         }
       }
-      const audiveris = await resolveExecutable(enginePaths(config).audiveris, 'audiveris')
-      const musescore = await resolveExecutable(enginePaths(config).musescore, 'MuseScore4')
-      if (!audiveris || !musescore) throw new Error('Audiveris or MuseScore 4 missing. Run omr_doctor for a diagnosis.')
-
-      const outRoot = args.outputDir ? path.resolve(String(args.outputDir)) : path.join(baseDir(ctx, config), stamp())
-      const frameDir = path.join(outRoot, 'frames')
-      await mkdir(frameDir, { recursive: true })
-      const frames = Math.max(1, Math.min(30, Number(args.frames ?? 8)))
-      const interval = Math.max(0.5, Number(args.intervalSec ?? 5))
+      const outRoot = args.outputDir ? path.resolve(String(args.outputDir)) : path.join(baseDir(settings), stamp())
+      const interval = Math.max(0.5, Number(args.intervalSec ?? settings.frameIntervalSec ?? 2))
+      const maxFrames = Math.max(1, Math.min(60, Number(args.frames ?? settings.maxFrames ?? 24)))
       const start = Math.max(0, Number(args.startSec ?? 0))
-      const fps = 1 / interval
-      const ff = await run(ffmpeg, [
-        '-y', '-ss', String(start), '-i', input,
-        '-vf', `fps=${fps.toFixed(4)}`, '-frames:v', String(frames),
-        path.join(frameDir, 'frame-%03d.png'),
-      ], { timeout: 10 * 60_000 })
-      const extracted = (await readdir(frameDir)).filter((n) => n.toLowerCase().endsWith('.png')).sort()
-      if (!extracted.length) {
-        return { ok: false, score: '', outputDir: outRoot, frames: 0, notes: [...notes, `ffmpeg produced no frames: ${(ff.stderr || ff.message).slice(-600)}`] }
+      const frames = await extractFrames({ ffmpeg, input, outRoot, start, interval, maxFrames, notes })
+      if (!frames.length) {
+        return { ok: false, score: '', outputDir: outRoot, frameCount: 0, frames: [], notes }
       }
-      notes.push(`Extracted ${extracted.length} frame(s) every ${interval}s from ${start}s.`)
-      const pages = extracted.map((n) => path.join(frameDir, n))
-      const result = await recognize({ audiveris, pages, workDir: outRoot, notes, tessdataDir: resolveTessdataDir(config) })
+      const picked = Array.isArray(args.pick) ? args.pick.map((p) => path.resolve(String(p))).filter((p) => existsSync(p)) : []
+      if (Array.isArray(args.pick) && picked.length !== args.pick.length) {
+        notes.push(`${args.pick.length - picked.length} picked path(s) do not exist and were ignored.`)
+      }
+      if (!picked.length && args.recognize === false) {
+        notes.push('Frames only. Inspect the thumbnails, then call omr_video with pick:[...] or pass frame paths to omr_score.')
+        return { ok: true, score: '', outputDir: outRoot, frameCount: frames.length, frames, notes }
+      }
+      const ranked = rankBySharpness(frames)
+      const pages = picked.length
+        ? picked
+        : args.autoSelect === false
+          ? frames.map((f) => f.path)
+          // One page per video is the common case; extra frames would be
+          // transcribed as extra pages of the same music. Multi-page videos
+          // pass the pages they want through pick.
+          : ranked.slice(0, 1).map((f) => f.path)
+      const audiveris = await resolveExecutable(enginePaths(settings).audiveris, 'audiveris')
+      const musescore = await resolveExecutable(enginePaths(settings).musescore, 'MuseScore4')
+      if (!audiveris || !musescore) throw new Error('Audiveris or MuseScore 4 missing. Run omr_doctor for a diagnosis.')
+      notes.push(picked.length ? `Transcribing ${pages.length} picked frame(s).` : `Transcribing the ${pages.length} sharpest frame(s).`)
+      const result = await recognize({ audiveris, pages, workDir: outRoot, notes, tessdataDir: resolveTessdataDir(settings) })
       if (!result.mxl) {
-        return { ok: false, score: '', outputDir: outRoot, frames: extracted.length, notes: [...notes, 'Audiveris produced no MusicXML; frames may be blurry, skewed or not score pages.'] }
+        return {
+          ok: false,
+          score: '',
+          outputDir: outRoot,
+          frameCount: frames.length,
+          frames,
+          notes: [...notes, 'Audiveris produced no MusicXML: frames may be blurry, skewed or not score pages. Inspect the thumbnails and pick better frames.'],
+        }
       }
       const target = path.join(outRoot, `${path.basename(result.mxl, path.extname(result.mxl))}.mscz`)
       const mscz = await toMscz({ musescore, mxl: result.mxl, target, notes })
-      if (mscz && args.openInMuseScore) await run(musescore, [mscz], { timeout: 60_000 })
-      return { ok: Boolean(mscz), score: mscz ?? '', outputDir: outRoot, frames: extracted.length, notes }
+      const open = args.openInMuseScore ?? settings.openInMuseScore
+      if (mscz && open) await run(musescore, [mscz], { timeout: 60_000 })
+      return { ok: Boolean(mscz), score: mscz ?? '', outputDir: outRoot, frameCount: frames.length, frames, notes }
     },
-    presentCall: (args) => ({ card: 'generic', title: 'Transcribe video score', kind: 'other', rawInput: args }),
+    presentCall: (args) => ({ card: 'generic', title: 'Video to frames / score', kind: 'other', rawInput: args }),
     isConcurrencySafe: false,
     timeoutMs: 45 * 60_000,
+  })
+
+  ctx.tools.register({
+    name: 'omr_frames',
+    description:
+      'Extract frames from a video only: writes frames plus small thumbnails and reports a sharpness score for each, without transcribing. Use it when a vision model should choose the pages, then pass the chosen frame paths to omr_score.',
+    parameters: {
+      type: 'object',
+      properties: {
+        input: { type: 'string', description: 'Absolute path to a video file.' },
+        outputDir: { type: 'string', description: 'Folder for the frames. Defaults to <home>/Documents/omr-output/<timestamp>.' },
+        startSec: { type: 'number', description: 'First second to sample (default 0).' },
+        intervalSec: { type: 'number', description: 'Seconds between sampled frames (default from settings: frameIntervalSec, 2).' },
+        frames: { type: 'number', description: 'Maximum frames to extract (default from settings: maxFrames, 24).' },
+      },
+      required: ['input'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          outputDir: { type: 'string' },
+          frameCount: { type: 'number' },
+          frames: { type: 'array', items: frameItemSchema },
+          notes: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['ok', 'outputDir', 'frameCount', 'frames', 'notes'],
+      },
+      render: textRender((v) => {
+        const lines = [v.ok ? `Extracted ${v.frameCount} frame(s)` : 'Frame extraction failed', `Artifacts: ${v.outputDir}`]
+        lines.push(...frameLines(v.frames))
+        for (const note of v.notes ?? []) lines.push(`- ${note}`)
+        return lines.join('\n')
+      }),
+    },
+    execute: async (args) => {
+      const settings = await loadSettings(config)
+      const notes = []
+      const input = path.resolve(String(args.input))
+      if (!existsSync(input)) throw new Error(`Input not found: ${input}`)
+      const ffmpeg = await findFfmpeg(settings)
+      if (!ffmpeg) {
+        return {
+          ok: false,
+          outputDir: '',
+          frameCount: 0,
+          frames: [],
+          notes: [
+            'ffmpeg is not installed, so video frames cannot be extracted.',
+            'Run "node scripts/install-ffmpeg.mjs" from the plugin package, or "winget install Gyan.FFmpeg", then retry.',
+          ],
+        }
+      }
+      const outRoot = args.outputDir ? path.resolve(String(args.outputDir)) : path.join(baseDir(settings), stamp())
+      const interval = Math.max(0.5, Number(args.intervalSec ?? settings.frameIntervalSec ?? 2))
+      const maxFrames = Math.max(1, Math.min(60, Number(args.frames ?? settings.maxFrames ?? 24)))
+      const start = Math.max(0, Number(args.startSec ?? 0))
+      const frames = await extractFrames({ ffmpeg, input, outRoot, start, interval, maxFrames, notes })
+      return { ok: frames.length > 0, outputDir: outRoot, frameCount: frames.length, frames, notes }
+    },
+    presentCall: (args) => ({ card: 'generic', title: 'Extract video frames', kind: 'other', rawInput: args }),
+    isConcurrencySafe: false,
+    timeoutMs: 20 * 60_000,
+  })
+
+  ctx.tools.register({
+    name: 'omr_settings',
+    description:
+      'Show or change the saved settings of this plugin. Values live in <DSH_HOME>/musescore-omr/settings.json and cover tool paths (audiveris, musescore, ffmpeg, tessdata), the output folder, and video defaults. Precedence: built-in defaults < settings.json < plugin config.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['show', 'path', 'set', 'reset'], description: 'show (default): print effective settings; path: print the settings file path; set: save the given keys; reset: delete the file.' },
+        audiverisPath: { type: 'string', description: 'Full path to Audiveris.exe.' },
+        musescorePath: { type: 'string', description: 'Full path to MuseScore4.exe.' },
+        ffmpegPath: { type: 'string', description: 'Full path to ffmpeg.exe.' },
+        tessdataDir: { type: 'string', description: 'Folder holding Tesseract *.traineddata files.' },
+        outputDir: { type: 'string', description: 'Default root folder for artifacts.' },
+        openInMuseScore: { type: 'boolean', description: 'Open the result in MuseScore after transcribing.' },
+        keepMusicXml: { type: 'boolean', description: 'Keep the intermediate MusicXML next to the .mscz.' },
+        maxPixels: { type: 'number', description: 'Images above this pixel count are scaled down before recognition.' },
+        frameIntervalSec: { type: 'number', description: 'Default seconds between sampled video frames.' },
+        maxFrames: { type: 'number', description: 'Default maximum video frames per run.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          path: { type: 'string', description: 'Settings file location.' },
+          settings: { type: 'object', description: 'Effective settings after the action.' },
+          notes: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['ok', 'path', 'settings', 'notes'],
+      },
+      render: textRender((v) => `Settings file: ${v.path}\n${JSON.stringify(v.settings, null, 2)}${(v.notes ?? []).length ? `\n${v.notes.map((n) => `- ${n}`).join('\n')}` : ''}`),
+    },
+    execute: async (args) => {
+      const action = String(args.action ?? 'show')
+      const patch = {}
+      for (const key of SETTINGS_KEYS) if (args[key] !== undefined) patch[key] = args[key]
+      const notes = []
+      if (action === 'reset') {
+        try {
+          await unlink(SETTINGS_FILE)
+          notes.push('Settings file removed; built-in defaults apply.')
+        } catch {
+          notes.push('No settings file to remove.')
+        }
+      } else if (action === 'set') {
+        const keys = Object.keys(patch).filter((k) => SETTINGS_KEYS.includes(k))
+        if (!keys.length) throw new Error(`Nothing to set. Keys: ${SETTINGS_KEYS.join(', ')}`)
+        await writeSettings(patch)
+        notes.push(`Saved: ${keys.join(', ')}.`)
+      }
+      const settings = await loadSettings(config)
+      return { ok: true, path: SETTINGS_FILE, settings, notes }
+    },
+    presentCall: (args) => ({ card: 'generic', title: 'OMR settings', kind: 'other', rawInput: args }),
+    isConcurrencySafe: false,
+    timeoutMs: 30_000,
   })
 }

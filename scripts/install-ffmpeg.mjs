@@ -144,7 +144,7 @@ async function main() {
   ].filter(Boolean)
 
   for (const candidate of known) {
-    if (existsSync(candidate)) {
+    if (!args.force && existsSync(candidate)) {
       await saveFfmpegPath(candidate)
       console.log(JSON.stringify({ ok: true, installed: true, ffmpeg: candidate, version: await version(candidate), settings: settingsFile }))
       return
@@ -164,6 +164,10 @@ async function main() {
   const bytes = await download(args.url, zip)
   process.stderr.write(`Unpacking into ${args.dir}\n`)
   await unzip(zip, args.dir)
+  // The archive is ~119 MiB and the unpacked tree is ~330 MiB; keep only the
+  // tree so a repeated install never leaves a second copy behind.
+  await rm(zip, { force: true })
+  await rm(path.dirname(zip), { recursive: true, force: true })
   const ffmpeg = await findIn(args.dir)
   if (!ffmpeg) throw new Error(`No ffmpeg.exe found under ${args.dir}`)
   await saveFfmpegPath(ffmpeg)

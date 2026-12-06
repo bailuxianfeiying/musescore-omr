@@ -70,6 +70,8 @@ plugin_manager action:"set_plugin" target:"include:musescore-omr" enabled:true
 
 设置文件：`<DSH_HOME>/musescore-omr/settings.json`，Windows 默认 `C:\Users\<你>\.dsh\musescore-omr\settings.json`。首次运行 `omr_settings` 或安装脚本时创建；直接改文件也行，下一次工具调用即生效，不用重启。
 
+三种改法等价，读写的是同一个文件：DSH 的「设置 → 插件 → MuseScore OMR」页面（表单，改完点保存即生效）、`omr_settings` 工具、直接编辑该文件。
+
 | 项 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `audiverisPath` | string | 自动探测 | `Audiveris.exe` 全路径 |

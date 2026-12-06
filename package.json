@@ -7,19 +7,27 @@
   "license": "MIT",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "fetch:tessdata": "node scripts/fetch-tessdata.mjs"
+    "fetch:tessdata": "node scripts/fetch-tessdata.mjs",
+    "install:ffmpeg": "node scripts/install-ffmpeg.mjs"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
     }
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "scripts",
     "locale/*.json",

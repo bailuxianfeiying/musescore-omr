@@ -36,7 +36,7 @@ DeepSeek Harness 只是调度者：它调用两个本机程序并回传产物路
 - `openInMuseScore`：完成后直接在 MuseScore 打开（默认 `false`）
 - `keepMusicXml`：保留中间 MusicXML（默认保留，便于核对识别结果）
 
-设置项共十项：`audiverisPath`、`musescorePath`、`ffmpegPath`、`tessdataDir`、`outputDir`、`openInMuseScore`、`keepMusicXml`、`maxPixels`、`frameIntervalSec`、`maxFrames`。设置文件在 `<DSH_HOME>/musescore-omr/settings.json`，用 `omr_settings` 读写，写入即生效；详细说明见 `docs/GUIDE.md` 的「配置」一节。
+设置项共十项：`audiverisPath`、`musescorePath`、`ffmpegPath`、`tessdataDir`、`outputDir`、`openInMuseScore`、`keepMusicXml`、`maxPixels`、`frameIntervalSec`、`maxFrames`。设置文件在 `<DSH_HOME>/musescore-omr/settings.json`，可在 DSH 的「设置 → 插件 → MuseScore OMR」页面里用表单编辑，也可以用 `omr_settings` 读写，写入即生效；详细说明见 `docs/GUIDE.md` 的「配置」一节。
 
 ## 前置条件
 
